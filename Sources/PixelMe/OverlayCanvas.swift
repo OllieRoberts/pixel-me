@@ -21,21 +21,39 @@ extension MeasurementTool {
 
 extension MeasurementUnit {
     var symbol: String { self == .pixels ? "px" : "pt" }
+
+    func number(_ value: CGFloat) -> String {
+        Double(value).formatted(.number.grouping(.never).precision(.fractionLength(0 ... 2)))
+    }
 }
 
 extension ScreenMeasurement {
     func formatted(in unit: MeasurementUnit) -> String {
-        func number(_ value: CGFloat) -> String {
-            Double(value).formatted(.number.grouping(.never).precision(.fractionLength(0 ... 2)))
-        }
-
         switch readout(in: unit) {
         case .area(let width, let height):
-            return "\(number(width)) × \(number(height)) \(unit.symbol)"
+            return "\(unit.number(width)) × \(unit.number(height)) \(unit.symbol)"
         case .distance(let length):
-            return "\(number(length)) \(unit.symbol)"
+            return "\(unit.number(length)) \(unit.symbol)"
         case .coordinates(let x, let y):
-            return "x \(number(x))   y \(number(y)) \(unit.symbol)"
+            return "x \(unit.number(x))   y \(unit.number(y)) \(unit.symbol)"
+        }
+    }
+}
+
+extension WindowProbeReading {
+    func formatted(in unit: MeasurementUnit) -> String {
+        func length(_ span: Span) -> String {
+            unit.number(unit == .pixels ? CGFloat(span.pixels) : span.points)
+        }
+        switch (horizontal, vertical) {
+        case (.some(let width), .some(let height)):
+            return "\(length(width)) × \(length(height)) \(unit.symbol)"
+        case (.some(let width), nil):
+            return "Width \(length(width)) \(unit.symbol)"
+        case (nil, .some(let height)):
+            return "Height \(length(height)) \(unit.symbol)"
+        case (nil, nil):
+            return ""
         }
     }
 }
@@ -55,6 +73,8 @@ final class OverlayCanvas: NSView {
         var unit = MeasurementUnit.pixels
         var pins: [ScreenMeasurement] = []
         var preview: ScreenMeasurement?
+        var autoProbe: WindowProbeReading?
+        var startingInstant = false
     }
 
     private let display: OverlayDisplay
@@ -133,6 +153,11 @@ final class OverlayCanvas: NSView {
         }
         for pin in drawing.pins { draw(pin, live: false) }
         if let preview = drawing.preview { draw(preview, live: true) }
+        if let autoProbe = drawing.autoProbe { draw(autoProbe) }
+        if drawing.startingInstant {
+            drawBadge("Starting Auto Measure…",
+                      near: CGPoint(x: bounds.midX - 88, y: display.controlsTop), accent: OverlayStyle.crosshair)
+        }
     }
 
     private func draw(_ measurement: ScreenMeasurement, live: Bool) {
@@ -150,14 +175,7 @@ final class OverlayCanvas: NSView {
         case .distance(let start, let end):
             accent = OverlayStyle.distance
             path = NSBezierPath()
-            addLine(to: path, from: start, to: end)
-            let horizontal = start.y == end.y
-            let dx: CGFloat = horizontal ? 0 : 5
-            let dy: CGFloat = horizontal ? 5 : 0
-            for point in [start, end] {
-                addLine(to: path, from: CGPoint(x: point.x - dx, y: point.y - dy),
-                        to: CGPoint(x: point.x + dx, y: point.y + dy))
-            }
+            addRuler(to: path, from: start, to: end)
             labelPosition = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
         case .crosshair(let point):
             accent = OverlayStyle.crosshair
@@ -168,13 +186,36 @@ final class OverlayCanvas: NSView {
             labelPosition = point
         }
 
+        drawGuide(path, accent: accent, width: live ? 1.5 : 1)
+        drawBadge(measurement.formatted(in: drawing.unit), near: labelPosition, accent: accent)
+    }
+
+    private func draw(_ reading: WindowProbeReading) {
+        let path = NSBezierPath()
+        if let span = reading.horizontal { addRuler(to: path, from: span.start, to: span.end) }
+        if let span = reading.vertical { addRuler(to: path, from: span.start, to: span.end) }
+        drawGuide(path, accent: OverlayStyle.crosshair, width: 1.5)
+        drawBadge(reading.formatted(in: drawing.unit), near: reading.cursor, accent: OverlayStyle.crosshair)
+    }
+
+    private func drawGuide(_ path: NSBezierPath, accent: NSColor, width: CGFloat) {
         path.lineWidth = 3
         OverlayStyle.surface.withAlphaComponent(0.8).setStroke()
         path.stroke()
-        path.lineWidth = live ? 1.5 : 1
+        path.lineWidth = width
         accent.setStroke()
         path.stroke()
-        drawBadge(measurement.formatted(in: drawing.unit), near: labelPosition, accent: accent)
+    }
+
+    private func addRuler(to path: NSBezierPath, from start: CGPoint, to end: CGPoint) {
+        addLine(to: path, from: start, to: end)
+        let horizontal = start.y == end.y
+        let dx: CGFloat = horizontal ? 0 : 5
+        let dy: CGFloat = horizontal ? 5 : 0
+        for point in [start, end] {
+            addLine(to: path, from: CGPoint(x: point.x - dx, y: point.y - dy),
+                    to: CGPoint(x: point.x + dx, y: point.y + dy))
+        }
     }
 
     private func addLine(to path: NSBezierPath, from start: CGPoint, to end: CGPoint) {

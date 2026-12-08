@@ -27,22 +27,51 @@ struct OverlayDisplay {
 
 @MainActor
 final class OverlayController {
+    private struct AutoProbe: Equatable {
+        let displayID: DisplayID
+        let reading: WindowProbeReading
+    }
+
     private let displays: @MainActor () -> [OverlayDisplay]
+    private let windowCapture: (any WindowCapturing)?
     private var showsControls = true
+    private var startingInstantOn: DisplayID?
+    private var autoUpdates: Task<Void, Never>?
+    private var autoProbe: AutoProbe? {
+        didSet {
+            if autoProbe != oldValue { refresh() }
+        }
+    }
     private(set) var panels: [OverlayPanel] = []
     private(set) var session = MeasurementSession()
     private(set) var unit: MeasurementUnit
     var unitDidChange: ((MeasurementUnit) -> Void)?
 
-    init(unit: MeasurementUnit = .pixels, displays: @escaping @MainActor () -> [OverlayDisplay] = OverlayDisplay.connected) {
+    var supportsAutoMeasure: Bool { windowCapture != nil }
+    var autoMeasureState: WindowCaptureState { windowCapture?.state ?? .idle }
+    var autoMeasureIsRunning: Bool {
+        switch autoMeasureState {
+        case .choosing, .starting, .sharing, .stopping:
+            return true
+        case .idle, .failed, .screenPermissionRequired:
+            return false
+        }
+    }
+
+    init(
+        unit: MeasurementUnit = .pixels,
+        displays: @escaping @MainActor () -> [OverlayDisplay] = OverlayDisplay.connected,
+        windowCapture: (any WindowCapturing)? = nil
+    ) {
         self.unit = unit
         self.displays = displays
+        self.windowCapture = windowCapture
+        windowCapture?.stateDidChange = { [weak self] state in self?.sharingStateDidChange(state) }
     }
 
     func begin(_ tool: MeasurementTool) {
-        if panels.isEmpty {
-            panels = displays().map { OverlayPanel(display: $0, controller: self) }
-        }
+        stopAutoMeasure()
+        preparePanels()
         guard let firstPanel = panels.first else { return }
         if !session.isActive { showsControls = true }
         session.begin(tool)
@@ -60,19 +89,50 @@ final class OverlayController {
     }
 
     func toggle() {
-        if session.isActive {
+        if session.isActive || autoMeasureIsRunning {
             finish()
         } else {
             begin(session.tool)
         }
     }
 
+    func beginAutoMeasure() {
+        guard let windowCapture, !autoMeasureIsRunning else { return }
+        session.end()
+        refresh()
+        windowCapture.begin()
+    }
+
+    func toggleInstantAutoMeasure(at pointer: CGPoint = NSEvent.mouseLocation) {
+        if autoMeasureIsRunning {
+            finish()
+        } else {
+            beginInstantAutoMeasure(at: pointer)
+        }
+    }
+
+    func beginInstantAutoMeasure(at pointer: CGPoint = NSEvent.mouseLocation) {
+        guard let windowCapture, !autoMeasureIsRunning,
+              let display = displays().first(where: { $0.frame.contains(pointer) }) else { return }
+        session.end()
+        preparePanels()
+        startingInstantOn = display.id
+        refresh()
+        windowCapture.beginInstant(displayID: display.id)
+        if autoMeasureState != .starting {
+            startingInstantOn = nil
+            refresh()
+        }
+    }
+
     func finish() {
         session.end()
+        stopAutoMeasure()
         refresh()
     }
 
     func displaysChanged() {
+        stopAutoMeasure()
         session.end()
         session.clear()
         panels.forEach { $0.close() }
@@ -154,13 +214,89 @@ final class OverlayController {
         return true
     }
 
+    func updateAutoProbe(at pointer: CGPoint) {
+        guard autoMeasureState == .sharing, let frame = windowCapture?.latestFrame,
+              let panel = panels.first(where: { $0.frame.contains(pointer) }),
+              let desktopTop = NSScreen.screens.first?.frame.maxY else {
+            autoProbe = nil
+            return
+        }
+
+        let screenPoint = CGPoint(x: pointer.x, y: desktopTop - pointer.y)
+        guard frame.screenRect.contains(screenPoint) else {
+            autoProbe = nil
+            return
+        }
+        switch frame.source {
+        case .window(let windowID):
+            guard NSWindow.windowNumber(at: pointer, belowWindowWithWindowNumber: 0) == Int(windowID) else {
+                autoProbe = nil
+                return
+            }
+        case .display(let displayID):
+            guard panel.displayID == displayID else {
+                autoProbe = nil
+                return
+            }
+        }
+
+        let origin = CGPoint(x: panel.frame.minX, y: desktopTop - panel.frame.maxY)
+        let geometry = WindowProbeGeometry(screenRect: frame.screenRect, sourceScale: frame.sourceScale)
+        let reading = geometry.reading(at: screenPoint, in: frame.raster, displayOrigin: origin)
+        autoProbe = reading.map { AutoProbe(displayID: panel.displayID, reading: $0) }
+    }
+
+    private func preparePanels() {
+        if panels.isEmpty {
+            panels = displays().map { OverlayPanel(display: $0, controller: self) }
+        }
+    }
+
+    private func sharingStateDidChange(_ state: WindowCaptureState) {
+        if state != .starting { startingInstantOn = nil }
+        clearAutoProbe()
+        refresh()
+        guard state == .sharing else { return }
+        preparePanels()
+        guard !panels.isEmpty else {
+            windowCapture?.stop()
+            return
+        }
+        // Poll the pointer so the live guide stays click-through and never takes keyboard focus.
+        autoUpdates = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                self.updateAutoProbe(at: NSEvent.mouseLocation)
+                do {
+                    try await Task.sleep(for: .milliseconds(33))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopAutoMeasure() {
+        startingInstantOn = nil
+        clearAutoProbe()
+        if autoMeasureIsRunning { windowCapture?.stop() }
+    }
+
+    private func clearAutoProbe() {
+        autoUpdates?.cancel()
+        autoUpdates = nil
+        autoProbe = nil
+    }
+
     private func refresh() {
         for panel in panels {
             let id = panel.displayID
             panel.present(
                 active: session.isActive, showsControls: showsControls, tool: session.tool, unit: unit,
                 pins: session.pins.filter { $0.displayID == id }.map(\.measurement),
-                preview: session.preview(on: id)
+                preview: session.preview(on: id),
+                autoProbe: autoProbe?.displayID == id ? autoProbe?.reading : nil,
+                startingInstant: startingInstantOn == id
             )
         }
     }

@@ -47,16 +47,19 @@ final class OverlayPanel: NSPanel {
 
     func present(
         active: Bool, showsControls: Bool, tool: MeasurementTool, unit: MeasurementUnit,
-        pins: [ScreenMeasurement], preview: ScreenMeasurement?
+        pins: [ScreenMeasurement], preview: ScreenMeasurement?, autoProbe: WindowProbeReading?,
+        startingInstant: Bool
     ) {
         let wasActive = canvas.drawing.active
         if wasActive && !active { orderOut(nil) }
         ignoresMouseEvents = !active
         controls.isHidden = !active || !showsControls
         controls.update(tool: tool, unit: unit)
-        canvas.drawing = .init(active: active, unit: unit, pins: pins, preview: preview)
+        canvas.drawing = .init(
+            active: active, unit: unit, pins: pins, preview: preview, autoProbe: autoProbe, startingInstant: startingInstant
+        )
 
-        if active || !pins.isEmpty {
+        if active || !pins.isEmpty || autoProbe != nil || startingInstant {
             if !isVisible { orderFrontRegardless() }
         } else if isVisible {
             orderOut(nil)

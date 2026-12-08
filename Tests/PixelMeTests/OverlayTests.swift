@@ -98,14 +98,166 @@ struct OverlayTests {
         #expect(clipboard.string(forType: .string) == "40 × 25 pt")
     }
 
+    @Test func probesOnlyTheVisibleSharedWindowAndStopsFromTheShortcut() async throws {
+        let frame = try fixtureFrame()
+        let shared = fixtureWindow(frame)
+        defer { shared.close() }
+
+        let capture = FixtureWindowCapture()
+        let controller = fixtureController(frame: frame, windowCapture: capture)
+        defer { controller.displaysChanged() }
+        controller.beginAutoMeasure()
+        #expect(capture.state == .choosing)
+        #expect(controller.panels.isEmpty)
+
+        let pointer = CGPoint(x: frame.minX + 170, y: frame.maxY - 125)
+        let desktopTop = try #require(NSScreen.screens.first?.frame.maxY)
+        let width = Int(frame.width)
+        let height = Int(frame.height)
+        let pixels: [UInt8] = (0..<(width * height)).flatMap { index in
+            let inside = (120..<290).contains(index % width) && (100..<155).contains(index / width)
+            let grey: UInt8 = inside ? 220 : 45
+            return [grey, grey, grey, 255]
+        }
+        let raster = try #require(PixelRaster(width: width, height: height, rgba: pixels))
+        let sharedHit = try await hitWindow(at: pointer, waitingFor: shared.windowNumber)
+        #expect(sharedHit == shared.windowNumber)
+        capture.share(CapturedWindowFrame(
+            source: .window(UInt32(shared.windowNumber)),
+            screenRect: CGRect(x: frame.minX, y: desktopTop - frame.maxY, width: frame.width, height: frame.height),
+            raster: raster, sourceScale: 1
+        ))
+        controller.updateAutoProbe(at: pointer)
+
+        let panel = try #require(controller.panels.first)
+        #expect(panel.isVisible)
+        #expect(panel.ignoresMouseEvents)
+        #expect(panel.canvas.drawing.autoProbe?.formatted(in: .pixels) == "170 × 55 px")
+        let liveHit = try await hitWindow(at: pointer, waitingFor: shared.windowNumber)
+        #expect(liveHit == shared.windowNumber)
+
+        let covering = fixtureWindow(frame)
+        defer { covering.close() }
+        let coveredHit = try await hitWindow(at: pointer, waitingFor: covering.windowNumber)
+        #expect(coveredHit == covering.windowNumber)
+        controller.updateAutoProbe(at: pointer)
+        #expect(panel.canvas.drawing.autoProbe == nil)
+        covering.orderOut(nil)
+
+        let uncoveredHit = try await hitWindow(at: pointer, waitingFor: shared.windowNumber)
+        #expect(uncoveredHit == shared.windowNumber)
+        controller.updateAutoProbe(at: pointer)
+        #expect(panel.canvas.drawing.autoProbe != nil)
+        controller.toggleInstantAutoMeasure(at: pointer)
+        #expect(capture.state == .idle)
+        #expect(capture.latestFrame == nil)
+        #expect(panel.canvas.drawing.autoProbe == nil)
+        #expect(!panel.isVisible)
+    }
+
+    @Test func cancelsWindowSelectionWhenYouReturnToManualMeasurement() throws {
+        let capture = FixtureWindowCapture()
+        let controller = fixtureController(frame: try fixtureFrame(), windowCapture: capture)
+        defer { controller.displaysChanged() }
+        controller.beginAutoMeasure()
+        #expect(capture.state == .choosing)
+        controller.begin(.distance)
+        #expect(capture.state == .idle)
+        #expect(controller.session.isActive)
+        #expect(controller.session.tool == .distance)
+    }
+
+    @Test func shortcutStartsInstantAutoMeasureOnTheDisplayUnderThePointer() throws {
+        let capture = FixtureWindowCapture()
+        let left = try fixtureFrame()
+        let right = left.offsetBy(dx: left.width, dy: 0)
+        let controller = OverlayController(displays: {
+            [
+                OverlayDisplay(id: 11, frame: left, scale: 2, controlsTop: 12),
+                OverlayDisplay(id: 22, frame: right, scale: 2, controlsTop: 12),
+            ]
+        }, windowCapture: capture)
+        defer { controller.displaysChanged() }
+        controller.begin(.area)
+
+        let pointer = CGPoint(x: right.midX, y: right.midY)
+        controller.toggleInstantAutoMeasure(at: pointer)
+        #expect(!controller.session.isActive)
+        #expect(capture.instantDisplay == 22)
+        #expect(capture.state == .starting)
+        #expect(controller.panels.first { $0.displayID == 22 }?.canvas.drawing.startingInstant == true)
+        #expect(controller.panels.first { $0.displayID == 11 }?.canvas.drawing.startingInstant == false)
+
+        controller.toggleInstantAutoMeasure(at: pointer)
+        #expect(capture.state == .idle)
+        #expect(controller.panels.allSatisfy { !$0.isVisible })
+    }
+
+    @Test func screenPermissionRequirementLeavesWindowSelectionAvailable() throws {
+        let capture = FixtureWindowCapture()
+        let frame = try fixtureFrame()
+        let controller = fixtureController(frame: frame, windowCapture: capture)
+        defer { controller.displaysChanged() }
+
+        controller.beginInstantAutoMeasure(at: CGPoint(x: frame.midX, y: frame.midY))
+        capture.requireScreenPermission()
+        #expect(!controller.autoMeasureIsRunning)
+        #expect(controller.panels.allSatisfy { !$0.isVisible })
+
+        controller.beginAutoMeasure()
+        #expect(capture.state == .choosing)
+    }
+
+    @Test func instantAutoMeasureUsesDisplayIdentityRatherThanWindowIdentity() throws {
+        let capture = FixtureWindowCapture()
+        let frame = try fixtureFrame()
+        let controller = fixtureController(frame: frame, windowCapture: capture)
+        defer { controller.displaysChanged() }
+        let pointer = CGPoint(x: frame.minX + 170, y: frame.maxY - 125)
+        controller.beginInstantAutoMeasure(at: pointer)
+
+        let desktopTop = try #require(NSScreen.screens.first?.frame.maxY)
+        let width = Int(frame.width)
+        let height = Int(frame.height)
+        let pixels: [UInt8] = (0..<(width * height)).flatMap { index in
+            let inside = (120..<290).contains(index % width) && (100..<155).contains(index / width)
+            let grey: UInt8 = inside ? 220 : 45
+            return [grey, grey, grey, 255]
+        }
+        let raster = try #require(PixelRaster(width: width, height: height, rgba: pixels))
+        let screenRect = CGRect(x: frame.minX, y: desktopTop - frame.maxY, width: frame.width, height: frame.height)
+        let panel = try #require(controller.panels.first)
+
+        capture.share(CapturedWindowFrame(source: .display(2), screenRect: screenRect, raster: raster, sourceScale: 1))
+        controller.updateAutoProbe(at: pointer)
+        #expect(panel.canvas.drawing.autoProbe == nil)
+
+        capture.share(CapturedWindowFrame(source: .display(1), screenRect: screenRect, raster: raster, sourceScale: 1))
+        controller.updateAutoProbe(at: pointer)
+        #expect(panel.canvas.drawing.autoProbe?.formatted(in: .pixels) == "170 × 55 px")
+        #expect(panel.ignoresMouseEvents)
+    }
+
     private func fixtureFrame() throws -> CGRect {
         _ = NSApplication.shared
         let visibleFrame = try #require(NSScreen.screens.first?.visibleFrame)
         return CGRect(x: visibleFrame.midX - 225, y: visibleFrame.midY - 140, width: 450, height: 280)
     }
 
-    private func fixtureController(frame: CGRect) -> OverlayController {
-        OverlayController(displays: { [OverlayDisplay(id: 1, frame: frame, scale: 2, controlsTop: 12)] })
+    private func fixtureController(frame: CGRect, windowCapture: (any WindowCapturing)? = nil) -> OverlayController {
+        OverlayController(
+            displays: { [OverlayDisplay(id: 1, frame: frame, scale: 2, controlsTop: 12)] },
+            windowCapture: windowCapture
+        )
+    }
+
+    private func fixtureWindow(_ frame: CGRect) -> NSWindow {
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = .white
+        window.level = .floating
+        window.orderFrontRegardless()
+        return window
     }
 
     private func hitWindow(at point: CGPoint, waitingFor expected: Int) async throws -> Int {
@@ -131,5 +283,34 @@ struct OverlayTests {
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber,
             context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53
         ))
+    }
+}
+
+@MainActor
+private final class FixtureWindowCapture: WindowCapturing {
+    private(set) var state = WindowCaptureState.idle {
+        didSet { stateDidChange?(state) }
+    }
+    private(set) var latestFrame: CapturedWindowFrame?
+    private(set) var instantDisplay: UInt32?
+    var stateDidChange: ((WindowCaptureState) -> Void)?
+
+    func begin() { state = .choosing }
+
+    func beginInstant(displayID: UInt32) {
+        instantDisplay = displayID
+        state = .starting
+    }
+
+    func requireScreenPermission() { state = .screenPermissionRequired }
+
+    func share(_ frame: CapturedWindowFrame) {
+        latestFrame = frame
+        state = .sharing
+    }
+
+    func stop() {
+        latestFrame = nil
+        state = .idle
     }
 }
